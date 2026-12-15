@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"gvboard/internal/config"
 	"gvboard/internal/database"
@@ -144,6 +146,83 @@ func TestTransactionRetry(t *testing.T) {
 			calls, err = run("retry-other", 5, func(int) error { return other })
 			if !errors.Is(err, other) || calls != 1 || count("retry-other") != 0 {
 				t.Errorf("非并发冲突的错误不应重做：调用 %d 次，%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestLockedTransactionCommitBeforeUnlock(t *testing.T) {
+	for _, driver := range testutil.Drivers() {
+		t.Run(driver, func(t *testing.T) {
+			db := testutil.DB(t, driver)
+			ctx := context.Background()
+
+			// 准备同一条 v2_subscription，模拟 Stat() 先 SELECT 再 ON DUPLICATE KEY UPDATE 同一 v2_stat_user 行。
+			sub := model.Subscription{UserID: 1001, UUID: "lock-test-uuid", Token: "lock-test-tok", IsPrimary: 1}
+			if err := db.Create(&sub).Error; err != nil {
+				t.Fatal(err)
+			}
+			const (
+				workers = 10
+				rounds  = 5
+				deltaU  = int64(100)
+				deltaD  = int64(250)
+			)
+			recordAt := int64(1765728000)
+
+			var wg sync.WaitGroup
+			errCh := make(chan error, workers*rounds)
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range rounds {
+						// attempts=1 不允许重试：若 RELEASE_LOCK 早于 COMMIT，MariaDB 11.8 会触发 ER_CHECKREAD (1020)
+						err := database.LockedTransaction(ctx, db, "stat_test", 10*time.Second, 1, func(tx *gorm.DB) error {
+							var got model.Subscription
+							if err := tx.Select("id, user_id").Where("id = ?", sub.ID).Take(&got).Error; err != nil {
+								return err
+							}
+							subID := got.ID
+							row := model.StatUser{
+								UserID: got.UserID, SubscriptionID: &subID, ServerRate: 1,
+								U: deltaU, D: deltaD, RecordType: "d", RecordAt: recordAt,
+								CreatedAt: recordAt, UpdatedAt: recordAt,
+							}
+							addCol := func(col string) clause.Expr {
+								if database.IsPostgres(tx) {
+									return gorm.Expr("v2_stat_user." + col + " + EXCLUDED." + col)
+								}
+								return gorm.Expr(col + " + VALUES(" + col + ")")
+							}
+							return tx.Clauses(clause.OnConflict{
+								Columns: []clause.Column{{Name: "server_rate"}, {Name: "subscription_id"}, {Name: "record_at"}},
+								DoUpdates: clause.Set{
+									{Column: clause.Column{Name: "u"}, Value: addCol("u")},
+									{Column: clause.Column{Name: "d"}, Value: addCol("d")},
+								},
+							}).Create(&row).Error
+						})
+						if err != nil {
+							errCh <- err
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Fatalf("LockedTransaction(attempts=1) 并发更新不应冲突失败: %v", err)
+			}
+
+			var stat model.StatUser
+			if err := db.Where("subscription_id = ? AND record_at = ?", sub.ID, recordAt).Take(&stat).Error; err != nil {
+				t.Fatal(err)
+			}
+			wantU := int64(workers*rounds) * deltaU
+			wantD := int64(workers*rounds) * deltaD
+			if stat.U != wantU || stat.D != wantD {
+				t.Errorf("累计流量 = (%d, %d)，期望 (%d, %d)", stat.U, stat.D, wantU, wantD)
 			}
 		})
 	}

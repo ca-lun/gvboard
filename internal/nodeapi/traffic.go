@@ -194,12 +194,7 @@ func (s *Service) Stat(ctx context.Context, t statTask) error {
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	now := s.now().Unix()
-	return database.Transaction(ctx, s.DB, statAttempts, func(tx *gorm.DB) error {
-		unlock, err := database.XactLock(tx, statLock, statLockTimeout)
-		if err != nil {
-			return err
-		}
-		defer unlock()
+	return database.LockedTransaction(ctx, s.DB, statLock, statLockTimeout, statAttempts, func(tx *gorm.DB) error {
 		owners := make(map[int64]int64, len(ids))
 		for i := 0; i < len(ids); i += 1000 {
 			var subs []model.Subscription
