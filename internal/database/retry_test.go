@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,21 +41,20 @@ func TestIsRetryable(t *testing.T) {
 	}
 }
 
-func TestXactLock(t *testing.T) {
+func TestLockedTransaction(t *testing.T) {
 	for _, driver := range testutil.Drivers() {
 		t.Run(driver, func(t *testing.T) {
 			db := testutil.DB(t, driver)
+			ctx := context.Background()
 			holding := make(chan struct{})
 			release := make(chan struct{})
 			acquired := make(chan time.Time, 1)
 			errs := make(chan error, 2)
 			go func() {
-				errs <- db.Transaction(func(tx *gorm.DB) error {
-					unlock, err := database.XactLock(tx, "test", 5*time.Second)
-					if err != nil {
+				errs <- database.LockedTransaction(ctx, db, "test", 5*time.Second, 1, func(tx *gorm.DB) error {
+					if err := tx.Create(&model.ServerGroup{Name: "locked"}).Error; err != nil {
 						return err
 					}
-					defer unlock()
 					close(holding)
 					<-release
 					return nil
@@ -62,13 +62,15 @@ func TestXactLock(t *testing.T) {
 			}()
 			<-holding
 			go func() {
-				errs <- db.Transaction(func(tx *gorm.DB) error {
-					unlock, err := database.XactLock(tx, "test", 5*time.Second)
-					if err != nil {
+				errs <- database.LockedTransaction(ctx, db, "test", 5*time.Second, 1, func(tx *gorm.DB) error {
+					acquired <- time.Now()
+					var n int64
+					if err := tx.Model(&model.ServerGroup{}).Where("name = ?", "locked").Count(&n).Error; err != nil {
 						return err
 					}
-					acquired <- time.Now()
-					unlock()
+					if n != 1 {
+						return fmt.Errorf("获取到锁时应能读到前一个事务已提交的数据，实际 %d 行", n)
+					}
 					return nil
 				})
 			}()
@@ -91,6 +93,49 @@ func TestXactLock(t *testing.T) {
 				if err := <-errs; err != nil {
 					t.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+// 锁早于提交释放时，后一个事务会读到旧值：MariaDB 报 1020，MySQL 与 PostgreSQL 丢失更新。
+func TestLockedTransactionSerializesReadModifyWrite(t *testing.T) {
+	for _, driver := range testutil.Drivers() {
+		t.Run(driver, func(t *testing.T) {
+			db := testutil.DB(t, driver)
+			row := model.StatServer{ServerID: 1, ServerType: "vmess", RecordType: "d", RecordAt: 1}
+			if err := db.Create(&row).Error; err != nil {
+				t.Fatal(err)
+			}
+			const workers, rounds = 10, 5
+			errs := make(chan error, workers*rounds)
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Go(func() {
+					for range rounds {
+						errs <- database.LockedTransaction(context.Background(), db, "test", 10*time.Second, 1, func(tx *gorm.DB) error {
+							var cur model.StatServer
+							if err := tx.First(&cur, row.ID).Error; err != nil {
+								return err
+							}
+							return tx.Model(&cur).Update("u", cur.U+1).Error
+						})
+					}
+				})
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got model.StatServer
+			if err := db.First(&got, row.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if got.U != workers*rounds {
+				t.Fatalf("u = %d，应为 %d", got.U, workers*rounds)
 			}
 		})
 	}
